@@ -1,0 +1,9 @@
+# Downloaded JMA GIS shapefile (about 150 MB); scripts/build_h3_mapping.py fetches it again when missing
+data/source/
+data/*.tmp
+
+# macOS Finder metadata
+.DS_Store
+
+# Local Mapbox token; generated from a repository secret on GitHub Actions
+config.js

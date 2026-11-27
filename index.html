@@ -1,0 +1,675 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>気象警報・注意報 H3 マップ</title>
+  <link href="https://api.mapbox.com/mapbox-gl-js/v3.9.0/mapbox-gl.css" rel="stylesheet">
+  <script src="https://api.mapbox.com/mapbox-gl-js/v3.9.0/mapbox-gl.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/sql-wasm.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/h3-js@4.1.0/dist/h3-js.umd.js"></script>
+  <!-- Sets window.MAPBOX_ACCESS_TOKEN. Generated from a repository secret by GitHub Actions;
+       for local use, copy config.example.js to config.js (git-ignored). -->
+  <script src="config.js"></script>
+  <style>
+    html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; }
+    #map { position: absolute; inset: 0; }
+    #panel {
+      position: absolute; top: 10px; left: 10px; z-index: 1;
+      background: rgba(255, 255, 255, 0.95); padding: 10px 12px; border-radius: 6px;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3); font-size: 13px; width: 270px;
+      max-height: calc(100% - 40px); overflow-y: auto;
+    }
+    #panel h1 { font-size: 15px; margin: 0 0 6px; }
+    .section { margin-top: 8px; border-top: 1px solid #ddd; padding-top: 6px; }
+    .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .row + .row { margin-top: 6px; }
+    button { font-size: 12px; padding: 3px 8px; cursor: pointer; }
+    button:disabled, select:disabled { cursor: default; opacity: 0.5; }
+    #fetch { font-weight: bold; }
+    .legend div { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
+    .legend span { width: 14px; height: 14px; border-radius: 2px; display: inline-block; }
+    .head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+    .head button { font-size: 11px; padding: 1px 6px; margin-left: 4px; }
+    #filter-list { display: grid; grid-template-columns: 1fr 1fr; gap: 1px 8px; }
+    #filter-list label { display: flex; align-items: center; gap: 3px; cursor: pointer; white-space: nowrap; }
+    #filter-list label.empty { color: #aaa; }
+    #filter-list .count { color: #888; font-size: 11px; }
+    #status { color: #555; margin-top: 6px; white-space: pre-line; }
+    .note { color: #888; margin-top: 4px; font-size: 12px; }
+    .mapboxgl-popup-content { font-size: 13px; max-height: 300px; overflow-y: auto; }
+    .mapboxgl-popup-content ul { margin: 2px 0 6px; padding-left: 18px; }
+    .mapboxgl-popup-content code { font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <div id="panel">
+    <h1>気象警報・注意報 × H3</h1>
+    <div class="row">
+      <button id="fetch" disabled title="短期フィードで新しく出た報だけを取り直します">最新のXMLを取得</button>
+      <button id="download" disabled>CSVにエクスポート</button>
+    </div>
+    <div class="row">
+      <button id="fetch-all" disabled title="長期フィードから全国分を取り直します">長期フィードで全件取り直す</button>
+    </div>
+    <div class="row" style="margin-top:6px">
+      <label for="res">H3 解像度</label>
+      <select id="res" disabled></select>
+    </div>
+    <div class="section legend">
+      <div><span style="background:#0c0c0c"></span>特別警報（レベル５）</div>
+      <div><span style="background:#aa00aa"></span>危険警報（レベル４）</div>
+      <div><span style="background:#ff2800"></span>警報（レベル３）</div>
+      <div><span style="background:#f2e700"></span>注意報（レベル２）</div>
+      <div><span style="border:2px solid #e8590c;box-sizing:border-box"></span>直近の更新で変化した区域</div>
+      <div><span style="height:0;border-top:3px solid #364fc7"></span>都道府県の境界</div>
+      <div><span style="height:0;border-top:1.5px solid #339af0"></span>二次細分区域（市町村等）の境界</div>
+    </div>
+    <div class="section">
+      <div class="head">
+        <strong>表示する種類</strong>
+        <span><button id="select-all">すべて</button><button id="select-none">解除</button></span>
+      </div>
+      <div id="filter-list"></div>
+    </div>
+    <div id="status">読み込み中…</div>
+    <div class="note">出典: 気象庁防災情報XML / 区域: 気象庁 予報区等GISデータ</div>
+  </div>
+
+  <script>
+    if (!window.MAPBOX_ACCESS_TOKEN) {
+      document.getElementById('status').textContent =
+        'Mapbox のアクセストークンがありません。config.example.js を config.js にコピーして設定してください。';
+      throw new Error('window.MAPBOX_ACCESS_TOKEN is not set (config.js missing?)');
+    }
+    mapboxgl.accessToken = window.MAPBOX_ACCESS_TOKEN;
+
+    // JMA XML "随時" feeds. The long-term feed covers about a week, so every office's latest report is
+    // included (about 3.7 MB). The short-term feed covers only the last several hours (about 0.3 MB) and
+    // is used for differential updates.
+    const LONG_FEED_URL = 'https://www.data.jma.go.jp/developer/xml/feed/extra_l.xml';
+    const SHORT_FEED_URL = 'https://www.data.jma.go.jp/developer/xml/feed/extra.xml';
+    // Precomputed area -> H3 mapping built by scripts/build_h3_mapping.py
+    const DB_URL = 'data/jma_h3.sqlite';
+    const SQLJS_WASM_URL = 'https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/sql-wasm.wasm';
+    // R06 (Reiwa 6) format reports, split by phenomenon (VPWW55 大雨, VPWW56 土砂, VPWW58 暴風,
+    // VPWW59 波浪, VPWW60 大雪, VPWW61 その他注意報, ...). Each carries the full current status for its phenomenon.
+    const REPORT_TITLE_PREFIX = '気象警報・注意報（Ｒ０６）';
+    const DEFAULT_RES = 6;
+    const LEVEL_COLORS = { 2: '#f2e700', 3: '#ff2800', 4: '#aa00aa', 5: '#0c0c0c' };
+    const CHANGED_COLOR = '#e8590c';
+    // Vector tileset of the warning areas (二次細分区域), built from the JMA shapefile with Mapbox MTS
+    // (scripts/build_area_geojsonl.py + scripts/area_tileset_recipe.json)
+    const AREA_TILESET_URL = 'mapbox://jtogashi.jma-warning-areas';
+    const AREA_SOURCE_LAYER = 'areas';
+    const PREF_LINE_COLOR = '#364fc7';
+    const AREA_LINE_COLOR = '#339af0';
+    // Draw the cell grid only when this few cells are in view, to keep panning smooth
+    const MAX_GRID_CELLS = 4000;
+
+    // Phenomenon groups shown as filter toggles. Wind-related pairs are grouped
+    // the same way as the JMA bosai site (暴風警報 / 強風注意報, 暴風雪警報 / 風雪注意報).
+    const PHENOMENA = [
+      { id: '大雨', names: ['大雨'] },
+      { id: '土砂災害', names: ['土砂災害'] },
+      { id: '高潮', names: ['高潮'] },
+      { id: '暴風・強風', names: ['暴風', '強風'] },
+      { id: '暴風雪・風雪', names: ['暴風雪', '風雪'] },
+      { id: '大雪', names: ['大雪'] },
+      { id: '波浪', names: ['波浪'] },
+      { id: '雷', names: ['雷'] },
+      { id: '融雪', names: ['融雪'] },
+      { id: '濃霧', names: ['濃霧'] },
+      { id: '乾燥', names: ['乾燥'] },
+      { id: 'なだれ', names: ['なだれ'] },
+      { id: '低温', names: ['低温'] },
+      { id: '霜', names: ['霜'] },
+      { id: '着氷', names: ['着氷'] },
+      { id: '着雪', names: ['着雪'] }
+    ];
+
+    const $ = id => document.getElementById(id);
+    const statusEl = $('status');
+    const fetchBtn = $('fetch');
+    const fetchAllBtn = $('fetch-all');
+    const downloadBtn = $('download');
+    const resSelect = $('res');
+
+    let db = null;                 // sql.js database holding the area -> H3 mapping
+    let areaNames = new Map();     // area code -> name
+    const mappings = new Map();    // resolution -> Map(h3 -> [codes of every area the cell overlaps])
+    let currentRes = DEFAULT_RES;
+    // Latest report per (report type, issuing office): key -> { url, updated, areas: { code: [kinds] } }.
+    // Each R06 report carries the full current status of its phenomenon for its office, so replacing a
+    // report with a newer one is all a differential update needs.
+    let reports = new Map();
+    let warnings = {};             // area code -> [{ name, status, level, phenomenon }], merged from reports
+    // Areas whose warnings changed in the latest differential update: area code -> previous warning names
+    let changedAreas = new Map();
+    let lastUpdate = null;         // { kind: 'full' | 'diff', updatedReports, fallback }
+    let affected = [];             // cells with a selected warning in the last paint (for CSV export)
+    let fetchInfo = null;          // { officeCount, reportCount, fetchedAt }
+    let busy = false;
+    const selected = new Set(PHENOMENA.map(p => p.id));
+
+    const map = new mapboxgl.Map({
+      container: 'map',
+      style: 'mapbox://styles/mapbox/light-v11',
+      // Show basemap labels in Japanese
+      language: 'ja',
+      projection: 'mercator',
+      // Restrict panning to Japan (Yonaguni to Minamitorishima, Okinotorishima to Wakkanai) with a small margin
+      maxBounds: [[120, 19], [156, 47]],
+      center: [137.5, 37.5],
+      zoom: 4.3
+    });
+    map.addControl(new mapboxgl.NavigationControl(), 'top-right');
+
+    // ---------- SQLite mapping ----------
+
+    async function loadDb() {
+      const SQL = await initSqlJs({ locateFile: () => SQLJS_WASM_URL });
+      const res = await fetch(DB_URL);
+      if (!res.ok) throw new Error(`${res.status} ${DB_URL}`);
+      db = new SQL.Database(new Uint8Array(await res.arrayBuffer()));
+      areaNames = new Map(query('SELECT code, name FROM areas'));
+      const meta = Object.fromEntries(query('SELECT key, value FROM meta'));
+      const resolutions = meta.resolutions.split(',').map(Number);
+      if (!resolutions.includes(currentRes)) currentRes = resolutions.at(-1);
+      resSelect.replaceChildren(...resolutions.map(r => new Option(`res ${r}`, r, false, r === currentRes)));
+      return meta;
+    }
+
+    // Returns rows as arrays (faster than objects for large result sets)
+    function query(sql, params = []) {
+      const stmt = db.prepare(sql);
+      stmt.bind(params);
+      const rows = [];
+      while (stmt.step()) rows.push(stmt.get());
+      stmt.free();
+      return rows;
+    }
+
+    // Cell -> areas lookup for one resolution, read from SQLite once and cached
+    function mappingFor(res) {
+      if (!mappings.has(res)) {
+        const rows = query(
+          'SELECT h3, group_concat(area_code) FROM area_cells WHERE resolution = ? GROUP BY h3', [res]);
+        mappings.set(res, new Map(rows.map(([cell, codes]) => [cell, codes.split(',')])));
+      }
+      return mappings.get(res);
+    }
+
+    // ---------- JMA XML ----------
+
+    // Returns child elements matching a local name (namespace-agnostic)
+    const kids = (el, name) => Array.from(el.children).filter(c => c.localName === name);
+    const kid = (el, name) => kids(el, name)[0];
+    const text = (el, name) => kid(el, name)?.textContent.trim() ?? '';
+
+    // Map a warning name to its R06 alert level.
+    // Names without an explicit level (e.g. 暴風警報, 濃霧注意報) are classified by suffix.
+    function levelOf(kindName) {
+      if (kindName.includes('特別警報')) return 5;
+      if (kindName.includes('危険警報')) return 4;
+      if (kindName.includes('警報')) return 3;
+      if (kindName.includes('注意報')) return 2;
+      return 0;
+    }
+
+    // Map a warning name to its phenomenon group, e.g. 'レベル４土砂災害危険警報' -> '土砂災害'.
+    // Unknown phenomena get added to the filter list on the fly.
+    function phenomenonOf(kindName) {
+      const base = kindName
+        .replace(/^レベル[0-9０-９]/, '')
+        .replace(/(特別警報|危険警報|警報|注意報)$/, '');
+      let group = PHENOMENA.find(p => p.names.includes(base));
+      if (!group) {
+        group = { id: base, names: [base] };
+        PHENOMENA.push(group);
+        selected.add(base);
+      }
+      return group.id;
+    }
+
+    async function fetchXml(url) {
+      const res = await fetch(url, { cache: 'no-cache' });
+      if (!res.ok) throw new Error(`${res.status} ${url}`);
+      return new DOMParser().parseFromString(await res.text(), 'application/xml');
+    }
+
+    // Read a feed and pick the newest R06 report for each (report type, issuing office) pair.
+    // Also returns the oldest entry time, to tell whether the feed still covers the last fetch.
+    async function readFeed(url) {
+      const feed = await fetchXml(url);
+      const latest = new Map();
+      let oldest = null;
+      for (const entry of feed.getElementsByTagNameNS('*', 'entry')) {
+        const updated = new Date(text(entry, 'updated'));
+        if (!oldest || updated < oldest) oldest = updated;
+        if (!text(entry, 'title').startsWith(REPORT_TITLE_PREFIX)) continue;
+        const reportUrl = kid(entry, 'link').getAttribute('href');
+        // File name looks like 20261127011929_0_VPWW55_471000.xml
+        const m = reportUrl.match(/_(VPWW\d+)_(\d+)\.xml$/);
+        if (!m) continue;
+        const key = `${m[1]}_${m[2]}`;
+        const prev = latest.get(key);
+        if (!prev || prev.updated < updated) latest.set(key, { url: reportUrl, updated });
+      }
+      return { latest, oldest };
+    }
+
+    // Municipality-level warnings in effect in one report: { areaCode: [kinds] }
+    function parseReport(doc) {
+      const result = {};
+      const body = doc.getElementsByTagNameNS('*', 'Body')[0];
+      if (!body) return result;
+      for (const warning of kids(body, 'Warning')) {
+        if (warning.getAttribute('type') !== '気象警報・注意報（市町村等）') continue;
+        for (const item of kids(warning, 'Item')) {
+          const code = text(kid(item, 'Area'), 'Code');
+          for (const kind of kids(item, 'Kind')) {
+            const name = text(kind, 'Name');
+            const status = text(kind, 'Status');
+            if (!name || status === '解除' || status === '発表警報・注意報はなし') continue;
+            (result[code] ??= []).push({ name, status, level: levelOf(name), phenomenon: phenomenonOf(name) });
+          }
+        }
+      }
+      return result;
+    }
+
+    // Run async tasks with limited concurrency
+    async function pool(items, limit, fn) {
+      const results = [];
+      let i = 0;
+      const workers = Array.from({ length: limit }, async () => {
+        while (i < items.length) {
+          const idx = i++;
+          results[idx] = await fn(items[idx]).catch(err => { console.warn(err); return null; });
+        }
+      });
+      await Promise.all(workers);
+      return results;
+    }
+
+    // Download the given feed entries and store them in `reports`. Returns the keys actually updated.
+    async function loadReports(entries) {
+      const docs = await pool(entries, 8, ([, e]) => fetchXml(e.url));
+      const updated = [];
+      entries.forEach(([key, e], i) => {
+        if (!docs[i]) return;  // keep the previous report if the download failed
+        reports.set(key, { url: e.url, updated: e.updated, areas: parseReport(docs[i]) });
+        updated.push(key);
+      });
+      return updated;
+    }
+
+    // Merge every report into area code -> warnings
+    function rebuildWarnings() {
+      const next = {};
+      for (const r of reports.values()) {
+        for (const [code, kinds] of Object.entries(r.areas)) (next[code] ??= []).push(...kinds);
+      }
+      warnings = next;
+    }
+
+    // Identity of an area's warnings, ignoring the 発表/継続 status
+    const signature = code => [...new Set((warnings[code] ?? []).map(k => k.name))].sort().join('|');
+
+    async function runFetch(task) {
+      if (busy) return;
+      busy = true;
+      fetchBtn.disabled = fetchAllBtn.disabled = true;
+      try {
+        await task();
+        const offices = new Set([...reports.keys()].map(k => k.split('_')[1]));
+        fetchInfo = { officeCount: offices.size, reportCount: reports.size, fetchedAt: new Date() };
+        renderFilters();
+        paint();
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = `取得に失敗しました: ${err.message}`;
+      } finally {
+        busy = false;
+        fetchBtn.disabled = fetchAllBtn.disabled = false;
+      }
+    }
+
+    // Full fetch from the long-term feed
+    async function fetchAll(fallback = false) {
+      statusEl.textContent = '長期フィードから全件取得中…';
+      const { latest } = await readFeed(LONG_FEED_URL);
+      reports = new Map();
+      const updated = await loadReports([...latest]);
+      rebuildWarnings();
+      changedAreas = new Map();
+      lastUpdate = { kind: 'full', updatedReports: updated.length, fallback };
+    }
+
+    // Differential update from the short-term feed: fetch only reports newer than what we have
+    async function fetchUpdates() {
+      statusEl.textContent = '短期フィードを確認中…';
+      const { latest, oldest } = await readFeed(SHORT_FEED_URL);
+      // If the short feed no longer reaches back to the last fetch, reports may have been missed
+      if (reports.size === 0 || !fetchInfo || !oldest || oldest > fetchInfo.fetchedAt) {
+        await fetchAll(reports.size > 0);
+        return;
+      }
+      const newer = [...latest].filter(([key, e]) => !reports.has(key) || reports.get(key).updated < e.updated);
+      statusEl.textContent = `新しい報 ${newer.length} 件を取得中…`;
+      // Areas the replaced reports covered, old and new contents both
+      const touched = new Set();
+      for (const [key] of newer) Object.keys(reports.get(key)?.areas ?? {}).forEach(c => touched.add(c));
+      const updated = await loadReports(newer);
+      for (const key of updated) Object.keys(reports.get(key).areas).forEach(c => touched.add(c));
+      // `warnings` still holds the state before this update until rebuildWarnings() runs
+      const before = new Map([...touched].map(c => [c, signature(c)]));
+      const previousNames = new Map([...touched].map(c => [c, [...new Set((warnings[c] ?? []).map(k => k.name))]]));
+      rebuildWarnings();
+      changedAreas = new Map([...touched]
+        .filter(c => before.get(c) !== signature(c))
+        .map(c => [c, previousNames.get(c)]));
+      lastUpdate = { kind: 'diff', updatedReports: updated.length, fallback: false };
+    }
+
+    // ---------- Coloring ----------
+
+    // Selected warnings in effect for a cell (any overlapping area), tagged with the area they come from
+    function cellWarnings(codes) {
+      return codes.flatMap(code =>
+        (warnings[code] ?? []).filter(k => selected.has(k.phenomenon)).map(k => ({ ...k, code })));
+    }
+
+    // Look up the affected cells (string matching only) and draw them.
+    // Cells of the same level are merged into their exact outline with cellsToMultiPolygon, so even
+    // res 8 stays light to render. (Compacting into parent cells is not used: a parent hexagon does
+    // not exactly cover its children, which would leave gaps and overhangs along the edges.)
+    function paint() {
+      const mapping = mappingFor(currentRes);
+      affected = [];
+      const byLevel = { 2: [], 3: [], 4: [], 5: [] };
+      const changedCells = [];
+      for (const [cell, codes] of mapping) {
+        if (codes.some(c => changedAreas.has(c))) changedCells.push(cell);
+        const kinds = cellWarnings(codes);
+        if (kinds.length === 0) continue;
+        const level = Math.max(...kinds.map(k => k.level));
+        affected.push({ cell, level, kinds });
+        byLevel[level]?.push(cell);
+      }
+      const features = Object.entries(byLevel)
+        .filter(([, cells]) => cells.length > 0)
+        .map(([level, cells]) => ({
+          type: 'Feature',
+          properties: { level: Number(level) },
+          geometry: { type: 'MultiPolygon', coordinates: h3.cellsToMultiPolygon(cells, true) }
+        }));
+      map.getSource('cells').setData({ type: 'FeatureCollection', features });
+      // Outline cells of areas that changed in the latest differential update (lifted ones included)
+      map.getSource('changed').setData({
+        type: 'Feature',
+        properties: {},
+        geometry: { type: 'MultiPolygon', coordinates: h3.cellsToMultiPolygon(changedCells, true) }
+      });
+      downloadBtn.disabled = !fetchInfo;
+      updateStatus(mapping);
+      updateGrid();
+    }
+
+    function updateStatus(mapping) {
+      const lines = [
+        `res ${currentRes}: ${mapping.size.toLocaleString()} セル中 ${affected.length.toLocaleString()} セルが該当`
+      ];
+      if (fetchInfo) {
+        lines.push(`XML: ${fetchInfo.officeCount} 官署・${fetchInfo.reportCount} 報`);
+        lines.push(`取得: ${fetchInfo.fetchedAt.toLocaleString('ja-JP')}`);
+        if (lastUpdate.kind === 'diff') {
+          lines.push(`短期フィードで差分更新: ${lastUpdate.updatedReports} 報を更新、${changedAreas.size} 区域で変化`);
+        } else {
+          lines.push(lastUpdate.fallback
+            ? '前回の取得から時間が空いたため、長期フィードで全件取得'
+            : '長期フィードで全件取得');
+        }
+      } else {
+        lines.push('XML 未取得');
+      }
+      statusEl.textContent = lines.join('\n');
+    }
+
+    // Outline the H3 cells in view once zoomed in far enough
+    function updateGrid() {
+      const source = map.getSource('grid');
+      if (!source) return;
+      const b = map.getBounds();
+      const bbox = [[b.getWest(), b.getSouth()], [b.getEast(), b.getSouth()],
+        [b.getEast(), b.getNorth()], [b.getWest(), b.getNorth()], [b.getWest(), b.getSouth()]];
+      // Rough estimate first, to avoid generating a huge list when zoomed out
+      const areaKm2 = Math.abs((b.getEast() - b.getWest()) * (b.getNorth() - b.getSouth())) * 111 * 91;
+      let features = [];
+      if (areaKm2 / h3.getHexagonAreaAvg(currentRes, 'km2') < MAX_GRID_CELLS) {
+        features = h3.polygonToCells(bbox, currentRes, true).map(c => ({
+          type: 'Feature',
+          properties: {},
+          geometry: { type: 'Polygon', coordinates: [h3.cellToBoundary(c, true)] }
+        }));
+      }
+      source.setData({ type: 'FeatureCollection', features });
+    }
+
+    // Draw one checkbox per phenomenon with the number of areas where it is in effect
+    function renderFilters() {
+      const counts = {};
+      for (const kinds of Object.values(warnings)) {
+        for (const id of new Set(kinds.map(k => k.phenomenon))) counts[id] = (counts[id] ?? 0) + 1;
+      }
+      $('filter-list').replaceChildren(...PHENOMENA.map(p => {
+        const label = document.createElement('label');
+        const n = counts[p.id] ?? 0;
+        if (n === 0) label.className = 'empty';
+        label.title = `${n} 区域で発表中`;
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = selected.has(p.id);
+        cb.addEventListener('change', () => {
+          cb.checked ? selected.add(p.id) : selected.delete(p.id);
+          paint();
+        });
+        const count = document.createElement('span');
+        count.className = 'count';
+        count.textContent = `(${n})`;
+        label.append(cb, p.id, count);
+        return label;
+      }));
+    }
+
+    function setAll(on) {
+      selected.clear();
+      if (on) PHENOMENA.forEach(p => selected.add(p.id));
+      renderFilters();
+      paint();
+    }
+
+    // Export the affected cells (current resolution and filter) as CSV
+    function downloadCsv() {
+      const esc = v => /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+      const header = ['h3', 'resolution', 'max_level', 'phenomena', 'warnings', 'area_codes', 'area_names',
+        'changed_in_last_update'];
+      const lines = affected.map(({ cell, level, kinds }) => {
+        // Only the assigned areas that actually have a selected warning in effect
+        const codes = [...new Set(kinds.map(k => k.code))];
+        return [
+          cell, currentRes, level,
+          [...new Set(kinds.map(k => k.phenomenon))].join('|'),
+          [...new Set(kinds.map(k => k.name))].join('|'),
+          codes.join('|'),
+          codes.map(c => areaNames.get(c) ?? '').join('|'),
+          // 1 if any overlapping area changed in the latest differential update
+          mappingFor(currentRes).get(cell).some(c => changedAreas.has(c)) ? 1 : 0
+        ].map(v => esc(String(v))).join(',');
+      });
+      const blob = new Blob(['\ufeff' + [header.join(','), ...lines].join('\n')], { type: 'text/csv' });
+      const a = document.createElement('a');
+      // Local time stamp such as 202611271744
+      const d = fetchInfo.fetchedAt;
+      const pad = n => String(n).padStart(2, '0');
+      const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}${pad(d.getHours())}${pad(d.getMinutes())}`;
+      a.href = URL.createObjectURL(blob);
+      a.download = `jma_warnings_h3_res${currentRes}_${stamp}.csv`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+
+    // Show the cell under the cursor (at the current resolution) with its areas and warnings
+    function showPopup(e) {
+      const cell = h3.latLngToCell(e.lngLat.lat, e.lngLat.lng, currentRes);
+      map.getSource('picked').setData({
+        type: 'Feature',
+        properties: {},
+        geometry: { type: 'Polygon', coordinates: [h3.cellToBoundary(cell, true)] }
+      });
+      const codes = mappingFor(currentRes).get(cell);
+      let html;
+      if (!codes) {
+        html = '<div>対応表に無いセルです（区域に重ならない海上など）</div>';
+      } else {
+        html = codes.map(code => {
+          let head = `${areaNames.get(code) ?? code} <span style="color:#888">${code}</span>`;
+          if (changedAreas.has(code)) {
+            const prev = changedAreas.get(code);
+            head += `<div style="color:${CHANGED_COLOR}">直近の更新で変化（以前: ${prev.length ? prev.join('、') : 'なし'}）</div>`;
+          }
+          const kinds = (warnings[code] ?? []).filter(k => selected.has(k.phenomenon));
+          const list = kinds.length
+            ? kinds.map(k => `<li>${k.name}（${k.status}）</li>`).join('')
+            : '<li>発表なし</li>';
+          return `<div>${head}<ul>${list}</ul></div>`;
+        }).join('');
+      }
+      new mapboxgl.Popup().setLngLat(e.lngLat)
+        .setHTML(`<div><code>${cell}</code> (res ${currentRes})</div>${html}`).addTo(map);
+    }
+
+    // ---------- Init ----------
+
+    // Start downloading the mapping DB in parallel with the basemap
+    const dbReady = loadDb();
+
+    map.on('load', async () => {
+      // Insert layers beneath the first label layer so place names stay readable
+      const beforeId = map.getStyle().layers.find(l => l.type === 'symbol')?.id;
+      const empty = { type: 'FeatureCollection', features: [] };
+      map.addSource('cells', { type: 'geojson', data: empty });
+      map.addSource('grid', { type: 'geojson', data: empty });
+      map.addSource('picked', { type: 'geojson', data: empty });
+      map.addSource('changed', { type: 'geojson', data: empty });
+      map.addSource('areas', { type: 'vector', url: AREA_TILESET_URL });
+      // Boundaries go beneath the cells so the warning colors stay on top.
+      // Warning areas (二次細分区域) from our own tileset
+      map.addLayer({
+        id: 'areas-line',
+        type: 'line',
+        source: 'areas',
+        'source-layer': AREA_SOURCE_LAYER,
+        paint: {
+          'line-color': AREA_LINE_COLOR,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 4, 0.4, 8, 1, 12, 1.8]
+        }
+      }, beforeId);
+      // Prefecture boundaries from the basemap's admin-1 lines (Mapbox Streets, Japanese worldview),
+      // drawn with a white casing so they stand out from the area lines
+      const prefFilter = ['all',
+        ['==', ['get', 'admin_level'], 1],
+        ['==', ['get', 'maritime'], 'false'],
+        ['==', ['get', 'iso_3166_1'], 'JP'],
+        ['match', ['get', 'worldview'], ['all', 'JP'], true, false]];
+      map.addLayer({
+        id: 'pref-line-casing',
+        type: 'line',
+        source: 'composite',
+        'source-layer': 'admin',
+        filter: prefFilter,
+        layout: { 'line-join': 'round' },
+        paint: {
+          'line-color': '#ffffff',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 4, 2.5, 8, 4, 12, 6],
+          'line-opacity': 0.8
+        }
+      }, beforeId);
+      map.addLayer({
+        id: 'pref-line',
+        type: 'line',
+        source: 'composite',
+        'source-layer': 'admin',
+        filter: prefFilter,
+        layout: { 'line-join': 'round' },
+        paint: {
+          'line-color': PREF_LINE_COLOR,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 4, 1, 8, 1.8, 12, 3]
+        }
+      }, beforeId);
+      // Hide the basemap's own grey dashed admin-1 lines, replaced by the layers above
+      for (const id of ['admin-1-boundary', 'admin-1-boundary-bg']) {
+        if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', 'none');
+      }
+      map.addLayer({
+        id: 'cells-fill',
+        type: 'fill',
+        source: 'cells',
+        paint: {
+          'fill-color': ['match', ['get', 'level'],
+            5, LEVEL_COLORS[5], 4, LEVEL_COLORS[4], 3, LEVEL_COLORS[3], LEVEL_COLORS[2]],
+          // Slightly translucent so the boundaries beneath stay visible
+          'fill-opacity': 0.55
+        }
+      }, beforeId);
+      map.addLayer({
+        id: 'grid-line',
+        type: 'line',
+        source: 'grid',
+        paint: { 'line-color': '#555', 'line-width': 0.6, 'line-opacity': 0.6 }
+      }, beforeId);
+      map.addLayer({
+        id: 'changed-line',
+        type: 'line',
+        source: 'changed',
+        paint: { 'line-color': CHANGED_COLOR, 'line-width': 2.5 }
+      }, beforeId);
+      map.addLayer({
+        id: 'picked-line',
+        type: 'line',
+        source: 'picked',
+        paint: { 'line-color': '#0050d0', 'line-width': 2 }
+      }, beforeId);
+
+      map.on('click', showPopup);
+      map.on('moveend', updateGrid);
+
+      fetchBtn.addEventListener('click', () => runFetch(fetchUpdates));
+      fetchAllBtn.addEventListener('click', () => runFetch(() => fetchAll()));
+      downloadBtn.addEventListener('click', downloadCsv);
+      $('select-all').addEventListener('click', () => setAll(true));
+      $('select-none').addEventListener('click', () => setAll(false));
+      resSelect.addEventListener('change', () => {
+        currentRes = Number(resSelect.value);
+        map.getSource('picked').setData(empty);
+        paint();
+      });
+
+      try {
+        statusEl.textContent = 'H3 対応表（SQLite）を読み込み中…';
+        await dbReady;
+        renderFilters();
+        paint();
+        resSelect.disabled = false;
+        // Full fetch once on load; afterwards the button applies differential updates
+        await runFetch(() => fetchAll());
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = `初期化に失敗しました: ${err.message}`;
+      }
+    });
+  </script>
+</body>
+</html>

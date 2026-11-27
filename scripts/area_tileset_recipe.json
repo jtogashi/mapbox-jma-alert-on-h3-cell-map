@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "layers": {
+    "areas": {
+      "source": "mapbox://tileset-source/jtogashi/jma-warning-areas",
+      "minzoom": 3,
+      "maxzoom": 10
+    }
+  }
+}
